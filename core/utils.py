@@ -24,14 +24,20 @@ class InputPadder:
         return x[..., c[0]:c[1], c[2]:c[3]]
 
 def bilinear_sampler(img: torch.Tensor, coords: torch.Tensor) -> torch.Tensor:
-    """ Wrapper for grid_sample, uses pixel coordinates """
-    H, W = img.shape[-2:]
+    """ Wrapper for grid_sample, uses pixel coordinates.
     
+    cuDNN grid_sample backward does not support bf16 / non-contiguous layouts,
+    so cuDNN is disabled here to fall back to the native implementation.
+    """
+    H, W = img.shape[-2:]
+
+    coords = coords.clone()
     coords[..., 0] = 2 * coords[..., 0] / (W-1) - 1
     coords[..., 1] = 2 * coords[..., 1] / (H-1) - 1
-    img = F.grid_sample(img, coords, align_corners=True)
 
-    return img
+    # Defact in CUDNN (Apr 2026) Ref: https://github.com/pytorch/pytorch/issues/88380
+    with torch.backends.cudnn.flags(enabled=False):
+        return F.grid_sample(img, coords, align_corners=True)
 
 def coords_grid(batch: int, ht: int, wd: int, device: torch.device, dtype: torch.dtype):
     coords = torch.meshgrid(

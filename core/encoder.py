@@ -2,6 +2,7 @@ import torch
 import numpy as np
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from .twins import Block
 from .utils import coords_grid
@@ -229,15 +230,16 @@ class CostPerceiverEncoder(nn.Module):
             x = self.input_layer(self.latent_tokens, x)
 
         short_cut = x
+        use_ckpt = torch.is_grad_enabled()
 
         for layer, vert_layer in zip(self.encoder_layers, self.vertical_encoder_layers):
             
             with torch.cuda.nvtx.range("SelfAttentionLayer"):
-                x = layer(x)
+                x = grad_checkpoint(layer, x, use_reentrant=False) if use_ckpt else layer(x)
                 x = x.view(B, H1*W1, self.cost_latent_token_num, -1).permute(0, 2, 1, 3).reshape(B*self.cost_latent_token_num, H1*W1, -1)
             
             with torch.cuda.nvtx.range("Vertical SelfAttnLayer"):
-                x = vert_layer(x, (H1, W1), context)
+                x = grad_checkpoint(vert_layer, x, (H1, W1), context, use_reentrant=False) if use_ckpt else vert_layer(x, (H1, W1), context)
                 x = x.view(B, self.cost_latent_token_num, H1*W1, -1).permute(0, 2, 1, 3).reshape(B*H1*W1, self.cost_latent_token_num, -1)
 
         x = x + short_cut
@@ -274,6 +276,17 @@ class MemoryEncoder(nn.Module):
         
         return corr
 
+    def _corr_and_encode(self, feat_s: torch.Tensor, feat_t: torch.Tensor,
+                         context: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build 6-D cost volume and encode it.
+
+        Factored out so it can be wrapped with gradient checkpointing — the
+        massive [B, heads, H, W, H, W] cost volume becomes a recomputed
+        intermediate instead of being held for backward.
+        """
+        cost_volume = self.corr(feat_s, feat_t).to(feat_s)
+        return self.cost_perceiver_encoder(cost_volume, context)
+
     def forward(self, img1, img2, context):
         imgs = torch.cat([img1, img2], dim=0)
         
@@ -286,10 +299,13 @@ class MemoryEncoder(nn.Module):
         B = feats.shape[0] // 2
         feat_s, feat_t = feats[:B], feats[B:]
         
-        with torch.cuda.nvtx.range("Build Corr Volume"):
-            cost_volume = self.corr(feat_s, feat_t).to(feats)
-        
-        with torch.cuda.nvtx.range("Cost Perceiver Enc"):
-            x, cost_maps = self.cost_perceiver_encoder(cost_volume, context)
+        with torch.cuda.nvtx.range("Corr Volume + Cost Perceiver Enc"):
+            if torch.is_grad_enabled():
+                x, cost_maps = grad_checkpoint(
+                    self._corr_and_encode, feat_s, feat_t, context,
+                    use_reentrant=False,
+                )
+            else:
+                x, cost_maps = self._corr_and_encode(feat_s, feat_t, context)
 
         return x, cost_maps
